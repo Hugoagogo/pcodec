@@ -97,6 +97,13 @@ internal static class NumberLatent
             $"Pco: number→latent conversion not implemented for {typeof(T).Name}");
     }
 
+    /// <summary>Forward map for a whole chunk.</summary>
+    public static void NumbersToLatents<T>(ReadOnlySpan<T> values, ulong[] latents) where T : unmanaged
+    {
+        Span<ulong> dst = latents.AsSpan(0, values.Length);
+        for (int i = 0; i < dst.Length; i++) dst[i] = NumberToLatent(values[i]);
+    }
+
     /// <summary>
     /// Reverse map: unsigned latent → number. For floats, latents with high bit
     /// set encode positives (XOR off the bit); cleared encodes negatives (NOT).

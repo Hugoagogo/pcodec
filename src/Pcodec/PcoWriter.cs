@@ -18,12 +18,10 @@ namespace Clast.Pcodec;
 /// emits any buffered partial chunk but doesn't end the stream.
 /// </para>
 /// <para>
-/// <b>Auto vs. fixed delta order:</b> when constructed with
-/// <c>consecutiveDeltaOrder = </c><see cref="Pco.AutoConsecutiveDeltaOrder"/>
-/// (the default), each chunk is encoded with auto mode-and-delta selection
-/// (slower per chunk but better ratio on heterogeneous data). Pass an explicit
-/// non-negative order to skip detection and encode every chunk in Classic mode
-/// with that order — much faster for high-throughput streaming.
+/// <b>Auto vs. fixed delta order:</b> by default, each chunk's mode and delta
+/// encoding are selected from a sample of its values. Set
+/// <see cref="CompressOptions.FixedDeltaOrder"/> to skip detection and encode every
+/// chunk in Classic mode with that order.
 /// </para>
 /// </remarks>
 public sealed class PcoWriter<T> : IDisposable where T : unmanaged
@@ -31,7 +29,7 @@ public sealed class PcoWriter<T> : IDisposable where T : unmanaged
     private readonly IBufferWriter<byte> _output;
     private readonly NumberType _numberType;
     private readonly LatentType _latentType;
-    private readonly int? _fixedDeltaOrder;
+    private readonly CompressOptions _options;
     private readonly int _nHint;
 
     private readonly T[] _buffer;
@@ -63,7 +61,7 @@ public sealed class PcoWriter<T> : IDisposable where T : unmanaged
         _output = output;
         _numberType = NumberLatent.ResolveNumberType<T>();
         _latentType = LatentTypes.ForNumberType(_numberType);
-        _fixedDeltaOrder = options.FixedDeltaOrder;
+        _options = options;
         _nHint = totalCountHint.HasValue
             ? (int)Math.Min(totalCountHint.Value, int.MaxValue)
             : 0;
@@ -115,51 +113,24 @@ public sealed class PcoWriter<T> : IDisposable where T : unmanaged
     private void EnsureHeader()
     {
         if (_headerWritten) return;
-        var bw = new BitWriter(initialCapacity: 32);
-        Encoder.WriteStandaloneHeaderPublic(bw, _numberType, _nHint);
-        WriteToOutput(bw.WrittenBytes());
+        EncoderScratch scratch = EncoderScratch.Rent();
+        scratch.Writer.Reset();
+        Encoder.WriteStandaloneHeader(scratch.Writer, _numberType, _nHint);
+        WriteToOutput(scratch.Writer.WrittenBytes());
+        EncoderScratch.Return(scratch);
         _headerWritten = true;
     }
 
     private void FlushBufferedChunk()
     {
-        int n = _bufferLen;
-        var latents = new ulong[n];
-        for (int i = 0; i < n; i++) latents[i] = NumberLatent.NumberToLatent<T>(_buffer[i]);
-
-        Encoder.ChunkOptions options = _fixedDeltaOrder is int order
-            ? new Encoder.ChunkOptions { Mode = ModeVariant.Classic, ConsecutiveDeltaOrder = order }
-            : PickAutoOptions(latents);
-
-        var bw = new BitWriter(initialCapacity: Math.Max(64, 16 + n * 8));
-        Encoder.WriteChunkPublic(bw, latents, _numberType, _latentType, options);
-        WriteToOutput(bw.WrittenBytes());
+        EncoderScratch scratch = EncoderScratch.Rent();
+        Encoder.EncodedChunk chunk = Pco.EncodeChunk<T>(
+            scratch, _buffer.AsSpan(0, _bufferLen), _numberType, _latentType, _options);
+        scratch.Writer.Reset();
+        Encoder.WriteStandaloneChunk(scratch.Writer, chunk);
+        WriteToOutput(scratch.Writer.WrittenBytes());
+        EncoderScratch.Return(scratch);
         _bufferLen = 0;
-    }
-
-    /// <summary>
-    /// Per-chunk auto-pick: trial-encode each (mode, delta) candidate and keep
-    /// the options that produced the smallest chunk body. Same algorithm as
-    /// <see cref="Pco.Compress{T}"/>'s auto path applied to one chunk.
-    /// </summary>
-    private Encoder.ChunkOptions PickAutoOptions(ulong[] latents)
-    {
-        var candidates = AutoPickerCandidates.Enumerate(latents, _numberType, _latentType);
-        Encoder.ChunkOptions bestOptions = candidates[0];
-        int bestSize = int.MaxValue;
-        foreach (var opts in candidates)
-        {
-            ulong[] copy = (ulong[])latents.Clone();
-            var bw = new BitWriter(initialCapacity: Math.Max(64, 16 + copy.Length * 8));
-            Encoder.WriteChunkPublic(bw, copy, _numberType, _latentType, opts);
-            int size = bw.WrittenBytes().Length;
-            if (size < bestSize)
-            {
-                bestSize = size;
-                bestOptions = opts;
-            }
-        }
-        return bestOptions;
     }
 
     private void WriteToOutput(ReadOnlySpan<byte> bytes)

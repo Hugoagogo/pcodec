@@ -31,6 +31,11 @@ internal static class Constants
     // Limits.
     internal const int MaxAnsBits = 14;
     internal const int MaxConsecutiveDeltaOrder = 7;
+    internal const int MaxConv1Order = 32;
+    /// <summary>The largest any delta encoding's metadata can get (Conv1 with the most weights).</summary>
+    internal const int MaxDeltaEncodingBits =
+        BitsToEncodeDeltaEncodingVariant + BitsToEncodeDeltaConvQuantization + BitsToEncodeDeltaConvNWeights
+        + 64 + MaxConv1Order * 32;
     internal const int CurrentStandaloneVersion = 3;
     internal const int CurrentFormatMajor = 4;
     internal const int CurrentFormatMinor = 1;

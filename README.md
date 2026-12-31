@@ -10,11 +10,12 @@ Encoder and decoder feature-parity with the Rust reference for the wrapped/stand
 
 - **Modes** — Classic, IntMult, FloatMult, FloatQuant (Dict on the decode side).
 - **Delta encoding** — NoOp, Consecutive, Lookback, Conv1.
-- **Auto-pick** — per-chunk brute-force across detected mode candidates and all delta variants.
+- **Auto-pick** — mode and delta encoding are chosen per chunk from a sample of its values, by the same rules as the Rust reference. `ThoroughDeltaSearch` looks harder, Conv1 included.
+- **Compression levels** — `CompressionLevel` 0–12 (default 8), with the same meaning as in the Rust reference.
 - **Streaming** — `PcoReader<T>` over `ReadOnlySequence<byte>`, `PcoWriter<T>` over `IBufferWriter<byte>`.
 - **Wrapped format** — `PcoWrappedDecoder<T>` / `PcoWrappedEncoder<T>` for hosts that manage chunk/page framing themselves (Vortex, parquet's pco extension, etc.).
 - **Multi-chunk** — transparent for inputs above the per-chunk format limit.
-- **Cross-validated** — every encoder feature is tested by encoding through Clast.Pcodec and decoding through the Rust reference binary.
+- **Cross-validated** — every encoder feature is tested by encoding through Clast.Pcodec and decoding through the Rust reference. Those tests are skipped unless `PCO_VERIFIER` names `tests/Pcodec.Tests/verify_pco.py` (needs Python with `pip install pcodec`).
 
 ## Quick start
 
@@ -24,6 +25,13 @@ using Clast.Pcodec;
 // One-shot
 byte[] encoded = Pco.Compress(values);              // auto mode/delta selection
 double[] decoded = Pco.Decompress<double>(encoded);
+
+// Options
+byte[] small = Pco.Compress(values, new CompressOptions
+{
+    CompressionLevel = 10,        // 0-12; default 8, as in the Rust reference
+    ThoroughDeltaSearch = true,   // several times slower; much smaller for some data
+});
 
 // Streaming (no T[] allocation, pipelines-friendly)
 using var writer = new PcoWriter<double>(bufferWriter);
@@ -49,12 +57,14 @@ double[] dst = new double[pageElementCount];
 decoder.DecodePage(chunk, wrapped.Page, pageElementCount, dst);
 ```
 
+Compression reuses its working memory per thread. It keeps buffers for chunks of up to 2^18 values, and frees larger ones after use.
+
 ## Layout
 
 ```
 src/Pcodec            Clast.Pcodec library
 tests/Pcodec.Tests    xUnit tests (multi-targeted: net10.0 + net472)
-bench/Pcodec.Bench    BenchmarkDotNet harness
+bench/Pcodec.Bench    Benchmarks: decoding, or with `-- encode` compression (BenchmarkDotNet)
 ```
 
 ## License

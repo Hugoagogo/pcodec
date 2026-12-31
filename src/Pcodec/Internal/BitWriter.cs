@@ -38,9 +38,22 @@ internal sealed class BitWriter
         BitsPastByte &= 7;
     }
 
-    private void EnsureCapacity(int neededAdditionalBytes)
+    /// <summary>The underlying buffer; only valid until the next write or <see cref="EnsureCapacity"/>.</summary>
+    public byte[] Buffer => _buf;
+
+    /// <summary>Start over with an empty buffer, keeping the allocation.</summary>
+    public void Reset()
     {
-        int required = ByteIdx + neededAdditionalBytes + Constants.OvershootPadding;
+        // Writes OR into the buffer, so whatever was written must be cleared.
+        int used = Math.Min(ByteIdx + (int)(BitsPastByte >> 3) + 1, _buf.Length);
+        Array.Clear(_buf, 0, used);
+        ByteIdx = 0;
+        BitsPastByte = 0;
+    }
+
+    public void EnsureCapacity(int neededAdditionalBytes)
+    {
+        int required = ByteIdx + (int)(BitsPastByte >> 3) + neededAdditionalBytes + Constants.OvershootPadding;
         if (_buf.Length < required)
         {
             int newSize = Math.Max(_buf.Length * 2, required);
@@ -106,6 +119,18 @@ internal sealed class BitWriter
         EnsureCapacity(bytes.Length);
         bytes.CopyTo(_buf.AsSpan(ByteIdx));
         ByteIdx += bytes.Length;
+    }
+
+    public void WriteAlignedByte(byte value)
+    {
+        Refill();
+        if (BitsPastByte != 0)
+        {
+            throw new InvalidOperationException(
+                $"Pco: cannot write aligned bytes when {BitsPastByte} bits past byte");
+        }
+        EnsureCapacity(1);
+        _buf[ByteIdx++] = value;
     }
 
     /// <summary>Pad the current bit position up to the next byte boundary.</summary>

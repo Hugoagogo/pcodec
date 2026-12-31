@@ -116,6 +116,14 @@ internal sealed class AnsDecoder
     /// </summary>
     internal static ushort[] SpreadStateSymbols(int sizeLog, ReadOnlySpan<uint> symbolWeights)
     {
+        var result = new ushort[1 << sizeLog];
+        SpreadStateSymbols(sizeLog, symbolWeights, result);
+        return result;
+    }
+
+    /// <summary>As above, into the first <c>1 &lt;&lt; sizeLog</c> cells of <paramref name="result"/>.</summary>
+    internal static void SpreadStateSymbols(int sizeLog, ReadOnlySpan<uint> symbolWeights, ushort[] result)
+    {
         uint tableSize = 1u << sizeLog;
         ulong totalWeight = 0;
         for (int i = 0; i < symbolWeights.Length; i++)
@@ -128,7 +136,6 @@ internal sealed class AnsDecoder
                 $"Pco: ANS table size log {sizeLog} disagrees with total bin weight {totalWeight}");
         }
 
-        var result = new ushort[tableSize];
         // Stride ≈ 3/5 of table_size, made odd so it is coprime with the power-of-two table_size.
         uint stride = (3u * tableSize) / 5u;
         if ((stride & 1) == 0)
@@ -146,6 +153,5 @@ internal sealed class AnsDecoder
                 step++;
             }
         }
-        return result;
     }
 }

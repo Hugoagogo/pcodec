@@ -79,6 +79,38 @@ public sealed class WrappedFormatTests
     }
 
     [Fact]
+    public void Empty_Chunk_RoundTrips()
+    {
+        AssertEmptyRoundTrips<byte>();
+        AssertEmptyRoundTrips<short>();
+        AssertEmptyRoundTrips<int>();
+        AssertEmptyRoundTrips<ulong>();
+        AssertEmptyRoundTrips<float>();
+        AssertEmptyRoundTrips<double>();
+    }
+
+    private static void AssertEmptyRoundTrips<T>() where T : unmanaged
+    {
+        CompressOptions[] options =
+        {
+            default,
+            new CompressOptions { CompressionLevel = 0 },
+            new CompressOptions { CompressionLevel = 12 },
+            new CompressOptions { ThoroughDeltaSearch = true },
+            new CompressOptions { FixedDeltaOrder = 0 },
+            new CompressOptions { FixedDeltaOrder = 7 },
+        };
+        foreach (CompressOptions o in options)
+        {
+            var encoder = new PcoWrappedEncoder<T>();
+            WrappedChunkBytes wrapped = encoder.EncodeChunk(ReadOnlySpan<T>.Empty, o);
+            var decoder = new PcoWrappedDecoder<T>(encoder.Header);
+            ChunkHandle chunk = decoder.BeginChunk(wrapped.ChunkMeta);
+            Assert.Equal(0, decoder.DecodePage(chunk, wrapped.Page, 0, Array.Empty<T>()));
+        }
+    }
+
+    [Fact]
     public void Same_ChunkHandle_Decodes_Multiple_Pages()
     {
         // The encoder always emits one page per chunk, but in principle a host

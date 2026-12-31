@@ -54,44 +54,18 @@ public sealed class PcoWrappedEncoder<T> where T : unmanaged
     public WrappedChunkBytes EncodeChunk(ReadOnlySpan<T> values, CompressOptions options = default)
     {
         Pco.ValidateOptions(options);
-        var latents = new ulong[values.Length];
-        for (int i = 0; i < values.Length; i++) latents[i] = NumberLatent.NumberToLatent<T>(values[i]);
 
-        Encoder.ChunkOptions encOptions = options.FixedDeltaOrder is int order
-            ? new Encoder.ChunkOptions { Mode = ModeVariant.Classic, ConsecutiveDeltaOrder = order }
-            : PickAutoOptions(latents);
-
-        var state = Encoder.BuildChunkEncoders(latents, _numberType, _latentType, encOptions);
-
-        var chunkMetaWriter = new BitWriter(initialCapacity: 64);
-        Encoder.EmitChunkMeta(chunkMetaWriter, state);
-
-        var pageWriter = new BitWriter(initialCapacity: Math.Max(64, 16 + values.Length * 8));
-        Encoder.EmitPage(pageWriter, state);
-
-        return new WrappedChunkBytes(chunkMetaWriter.ToArray(), pageWriter.ToArray());
-    }
-
-    /// <summary>Per-chunk auto-pick: trial all detected (mode, delta) candidates and keep the smallest chunk-meta+page.</summary>
-    private Encoder.ChunkOptions PickAutoOptions(ulong[] latents)
-    {
-        var candidates = AutoPickerCandidates.Enumerate(latents, _numberType, _latentType);
-        Encoder.ChunkOptions bestOptions = candidates[0];
-        int bestSize = int.MaxValue;
-        foreach (var opts in candidates)
-        {
-            ulong[] copy = (ulong[])latents.Clone();
-            var state = Encoder.BuildChunkEncoders(copy, _numberType, _latentType, opts);
-            // Trial-emit into trash bit writers just to measure; we only care
-            // about (chunk-meta + page) byte-sum as the cost metric.
-            var bw1 = new BitWriter(initialCapacity: 64);
-            Encoder.EmitChunkMeta(bw1, state);
-            var bw2 = new BitWriter(initialCapacity: Math.Max(64, 16 + copy.Length * 8));
-            Encoder.EmitPage(bw2, state);
-            int size = bw1.WrittenBytes().Length + bw2.WrittenBytes().Length;
-            if (size < bestSize) { bestSize = size; bestOptions = opts; }
-        }
-        return bestOptions;
+        EncoderScratch scratch = EncoderScratch.Rent();
+        Encoder.EncodedChunk chunk = Pco.EncodeChunk(scratch, values, _numberType, _latentType, options);
+        BitWriter writer = scratch.Writer;
+        writer.Reset();
+        Encoder.WriteChunkMeta(writer, chunk);
+        byte[] chunkMeta = writer.ToArray();
+        writer.Reset();
+        Encoder.WritePage(writer, chunk);
+        byte[] page = writer.ToArray();
+        EncoderScratch.Return(scratch);
+        return new WrappedChunkBytes(chunkMeta, page);
     }
 }
 

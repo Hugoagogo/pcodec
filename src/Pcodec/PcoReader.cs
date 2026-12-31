@@ -155,7 +155,11 @@ public sealed class PcoReader<T> : IDisposable where T : unmanaged
     private bool TryAdvanceToNextChunk(ref BitReader reader)
     {
         byte typeByte = reader.ReadAlignedBytes(1)[0];
-        if (typeByte == Constants.MagicTerminationByte) return false;
+        if (typeByte == Constants.MagicTerminationByte)
+        {
+            reader.CheckInBounds(); // else it's padding, and the data was cut off
+            return false;
+        }
 
         NumberType chunkType = StandaloneHeader.ParseNumberType(typeByte);
         if (chunkType != _expectedType)

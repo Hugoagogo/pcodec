@@ -59,6 +59,7 @@ public static class Pco
             byte typeByte = reader.ReadAlignedBytes(1)[0];
             if (typeByte == Constants.MagicTerminationByte)
             {
+                reader.CheckInBounds(); // else it's padding, and the file was cut off
                 break;
             }
 
@@ -166,17 +167,32 @@ public static class Pco
         NumberType numberType = NumberLatent.ResolveNumberType<T>();
         LatentType latentType = LatentTypes.ForNumberType(numberType);
 
-        var latents = new ulong[values.Length];
-        for (int i = 0; i < values.Length; i++)
+        EncoderScratch scratch = EncoderScratch.Rent();
+        BitWriter writer = scratch.Writer;
+        writer.Reset();
+        Encoder.WriteStandaloneHeader(writer, numberType, values.Length);
+        if (values.Length > 0)
         {
-            latents[i] = NumberLatent.NumberToLatent<T>(values[i]);
+            Encoder.WriteStandaloneChunk(writer, EncodeChunk(scratch, values, numberType, latentType, options));
         }
+        writer.WriteAlignedByte(Constants.MagicTerminationByte);
+        byte[] result = writer.ToArray();
+        EncoderScratch.Return(scratch);
+        return result;
+    }
 
-        if (options.FixedDeltaOrder is int order)
-        {
-            return Encoder.Encode(latents, numberType, latentType, order);
-        }
-        return CompressAuto(latents, numberType, latentType);
+    /// <summary>Encode one non-empty chunk as the options say. The result lives in <paramref name="scratch"/>.</summary>
+    internal static Encoder.EncodedChunk EncodeChunk<T>(
+        EncoderScratch scratch, ReadOnlySpan<T> values, NumberType numberType, LatentType latentType, in CompressOptions options)
+        where T : unmanaged
+    {
+        NumberLatent.NumbersToLatents(values, scratch.EnsureLatents(values.Length));
+        Encoder.ChunkOptions? fixedOptions = options.FixedDeltaOrder is int order
+            ? new Encoder.ChunkOptions { Mode = ModeVariant.Classic, ConsecutiveDeltaOrder = order }
+            : null;
+        return Encoder.EncodeChunk(
+            scratch, values.Length, numberType, latentType, fixedOptions, options.EffectiveCompressionLevel,
+            options.ThoroughDeltaSearch);
     }
 
     internal static void ValidateOptions(CompressOptions options)
@@ -187,6 +203,12 @@ public static class Pco
             throw new ArgumentOutOfRangeException(
                 nameof(options),
                 $"FixedDeltaOrder must be null or in [0, {Constants.MaxConsecutiveDeltaOrder}]; got {order}");
+        }
+        if (options.CompressionLevel is int level && (level < 0 || level > CompressOptions.MaxCompressionLevel))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(options),
+                $"CompressionLevel must be null or in [0, {CompressOptions.MaxCompressionLevel}]; got {level}");
         }
         if (options.ChunkSize < 0)
         {
@@ -207,34 +229,5 @@ public static class Pco
             writer.Write(values);
         }
         return buf.ToArray();
-    }
-
-    /// <summary>
-    /// Brute-force auto-picker: encodes the data with each candidate delta
-    /// order in [0, MaxConsecutiveDeltaOrder] and returns the smallest output.
-    /// </summary>
-    /// <remarks>
-    /// A cheaper single-bin cost estimate was too loose for data with rare
-    /// outliers (e.g. f64 sine, where zero-crossings produce huge latent
-    /// deltas that dominate the single-bin range but get isolated in their
-    /// own bin during multi-bin selection). Brute-forcing each order and
-    /// measuring the actual encoded size catches that case correctly.
-    /// Encoding cost is O(orders × n log n) due to per-order bin selection
-    /// (sort) — ~tens of ms for 100K elements.
-    /// </remarks>
-    private static byte[] CompressAuto(ulong[] latents, NumberType numberType, LatentType latentType)
-    {
-        var candidates = AutoPickerCandidates.Enumerate(latents, numberType, latentType);
-        byte[]? best = null;
-        foreach (var opts in candidates)
-        {
-            ulong[] copy = (ulong[])latents.Clone();
-            byte[] encoded = Encoder.Encode(copy, numberType, latentType, opts);
-            if (best is null || encoded.Length < best.Length)
-            {
-                best = encoded;
-            }
-        }
-        return best!;
     }
 }

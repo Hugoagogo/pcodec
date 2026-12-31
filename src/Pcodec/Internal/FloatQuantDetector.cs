@@ -7,142 +7,68 @@ namespace Clast.Pcodec.Internal;
 
 /// <summary>
 /// Detects whether the float sample looks like quantized values (e.g., upcast
-/// f32→f64 with the low 29 mantissa bits zero). Returns the best k or null.
-/// Mirrors Rust's <c>mode::float_quant::estimate_best_k_and_bits_saved</c>.
+/// f32→f64 with the low 29 mantissa bits zero). Mirrors Rust's
+/// <c>mode::float_quant::compute_bid</c>.
 /// </summary>
 internal static class FloatQuantDetector
 {
     /// <summary>Threshold (bits saved per num) to commit to FloatQuant.</summary>
     private const double RequiredBitsSavedPerNum = 1.5;
 
-    private const int SampleSize = 256;
-
     /// <summary>f32 detector. Returns the best k or null.</summary>
-    public static int? DetectF32(ReadOnlySpan<ulong> latents)
-    {
-        const int precisionBits = 23;
-        return Detect(latents, precisionBits, latentBits: 32);
-    }
+    public static int? DetectF32(ReadOnlySpan<ulong> latents) => Detect(latents, isF32: true);
 
     /// <summary>f64 detector. Returns the best k or null.</summary>
-    public static int? DetectF64(ReadOnlySpan<ulong> latents)
+    public static int? DetectF64(ReadOnlySpan<ulong> latents) => Detect(latents, isF32: false);
+
+    private static int? Detect(ReadOnlySpan<ulong> latents, bool isF32)
     {
-        const int precisionBits = 52;
-        return Detect(latents, precisionBits, latentBits: 64);
+        EncoderScratch scratch = EncoderScratch.Rent();
+        FloatSample sample = FloatSample.Choose(latents, isF32, scratch);
+        int? result = Detect(sample, scratch, out int k) > 0 ? k : null;
+        EncoderScratch.Return(scratch);
+        return result;
     }
 
-    private static int? Detect(ReadOnlySpan<ulong> latents, int precisionBits, int latentBits)
+    /// <summary>Returns the estimated bits saved per value over Classic; 0 if quantizing isn't worthwhile.</summary>
+    public static double Detect(in FloatSample sample, EncoderScratch scratch, out int k)
     {
-        int n = latents.Length;
-        if (n < 8) return null;
+        k = 0;
+        if (sample.N == 0) return 0;
+        double savedPerInfrequentPrimary = EstimateBestK(sample, out k);
+        if (savedPerInfrequentPrimary <= RequiredBitsSavedPerNum) return 0;
 
-        // Histogram: hist[i] = count of samples with exactly i trailing zeros in
-        // the IEEE bit pattern, capped at PRECISION_BITS.
-        var hist = new int[precisionBits + 1];
-
-        int totalSamples;
-        if (n <= SampleSize)
+        SavingsCounter savings = scratch.Savings;
+        savings.Reset(sample.N);
+        for (int i = 0; i < sample.N; i++)
         {
-            totalSamples = n;
-            for (int i = 0; i < n; i++)
-            {
-                int tz = TrailingZerosOfFloatBits(latents[i], latentBits, precisionBits);
-                hist[tz]++;
-            }
+            savings.Add(sample.Bits(sample.Values[i]) >> k, savedPerInfrequentPrimary);
         }
-        else
-        {
-            totalSamples = SampleSize;
-            var rng = new Random(Seed: 17);
-            for (int i = 0; i < SampleSize; i++)
-            {
-                int idx = rng.Next(n);
-                int tz = TrailingZerosOfFloatBits(latents[idx], latentBits, precisionBits);
-                hist[tz]++;
-            }
-        }
+        double saved = savings.BitsSavedPerNum(sample.N);
+        return saved > RequiredBitsSavedPerNum ? saved : 0;
+    }
 
-        // Reverse cumulative sum: hist[k] = count with AT LEAST k trailing zeros.
-        int csum = 0;
-        for (int i = hist.Length - 1; i >= 0; i--)
-        {
-            csum += hist[i];
-            hist[i] = csum;
-        }
+    private static double EstimateBestK(in FloatSample sample, out int bestK)
+    {
+        // atLeast[i] = count of samples with at least i trailing zeros in the mantissa.
+        Span<int> atLeast = stackalloc int[53];
+        atLeast.Clear();
+        for (int i = 0; i < sample.N; i++) atLeast[sample.TrailingMantissaZeros(sample.Values[i])]++;
+        for (int i = sample.PrecisionBits - 1; i >= 0; i--) atLeast[i] += atLeast[i + 1];
 
-        // For each k from 1 up: bits_saved = k - worst_case_categorical_entropy(freq, 2^k - 1).
-        // Pick the first local maximum (later maxima usually mean the primary distribution becomes degenerate).
-        int bestK = 0;
+        // Pick the first local maximum of bits_saved = k - worst_case_entropy; later maxima
+        // usually mean the primary distribution becomes degenerate.
+        bestK = 0;
         double bestBitsSaved = 0.0;
-        for (int k = 1; k <= precisionBits; k++)
+        for (int k = 1; k <= sample.PrecisionBits; k++)
         {
-            int occurrences = hist[k];
-            if (occurrences == 0) continue;
-
-            double freq = (double)occurrences / totalSamples;
-            double nCategoriesM1 = (1L << k) - 1L;
-            double worstCaseEntropy = WorstCaseCategoricalEntropy(freq, nCategoriesM1);
-            double bitsSaved = k - worstCaseEntropy;
-            if (bitsSaved > bestBitsSaved)
-            {
-                bestK = k;
-                bestBitsSaved = bitsSaved;
-            }
-            else
-            {
-                break;
-            }
+            if (atLeast[k] == 0) break;
+            double freq = (double)atLeast[k] / sample.N;
+            double bitsSaved = k - IntMultDetector.WorstCaseCategoricalEntropy(freq, (1L << k) - 1L);
+            if (bitsSaved <= bestBitsSaved) break;
+            bestK = k;
+            bestBitsSaved = bitsSaved;
         }
-
-        if (bestBitsSaved >= RequiredBitsSavedPerNum && bestK > 0)
-        {
-            return bestK;
-        }
-        return null;
-    }
-
-    /// <summary>
-    /// IEEE bit pattern of the original float (NOT the latent-ordered form), counted
-    /// for trailing zeros, capped at <paramref name="precisionBits"/>. Latents are
-    /// converted back via <c>from_latent_ordered</c>'s bit-cast inverse.
-    /// </summary>
-    private static int TrailingZerosOfFloatBits(ulong latent, int latentBits, int precisionBits)
-    {
-        ulong mid = 1UL << (latentBits - 1);
-        // Recover IEEE bits from latent_ordered:
-        //   positive (latent >= MID): bits = latent ^ MID
-        //   negative (latent <  MID): bits = ~latent
-        ulong bits = latent >= mid ? latent ^ mid : ~latent;
-        if (latentBits < 64)
-        {
-            bits &= (1UL << latentBits) - 1UL;
-        }
-        if (bits == 0) return precisionBits; // +0.0 — treat as fully-zero mantissa
-        int tz = TrailingZeros(bits);
-        return tz < precisionBits ? tz : precisionBits;
-    }
-
-    private static int TrailingZeros(ulong x)
-    {
-        if (x == 0) return 64;
-        int n = 0;
-        while ((x & 1UL) == 0)
-        {
-            n++;
-            x >>= 1;
-        }
-        return n;
-    }
-
-    private static double WorstCaseCategoricalEntropy(double concentratedP, double nCategoriesM1)
-    {
-        return SingleCategoryEntropy(concentratedP)
-            + nCategoriesM1 * SingleCategoryEntropy((1.0 - concentratedP) / nCategoriesM1);
-    }
-
-    private static double SingleCategoryEntropy(double p)
-    {
-        if (p <= 0.0 || p >= 1.0) return 0.0;
-        return -p * Math.Log(p) * 1.4426950408889634; // log2(p)
+        return bestBitsSaved;
     }
 }

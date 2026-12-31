@@ -270,6 +270,7 @@ internal sealed class LatentVarBatchDecoder
             {
                 staleByteIdx += bitsPastByte >> 3;
                 bitsPastByte &= 7;
+                if (staleByteIdx > src.Length - sizeof(ulong)) ThrowOutOfBounds();
                 ulong packed = ReadU64Unaligned(ref MemoryMarshal.GetReference(src), (int)staleByteIdx);
 
                 AnsNode n0 = nodes[s0];
@@ -347,6 +348,12 @@ internal sealed class LatentVarBatchDecoder
         // bit-reader-state dependency), giving the JIT room to unroll/vectorize.
         if (csum > 0)
         {
+            // The reads below don't check bounds. The last one starts before the end of the
+            // offsets, and touches at most 15 bytes from there.
+            if (reader.StaleByteIdx + ((reader.BitsPastByte + csum) >> 3) > reader.Source.Length - 15)
+            {
+                ThrowOutOfBounds();
+            }
             if (MaxOffsetBits <= 57)
             {
                 ReadOffsetsSimple(ref reader, dst, preDeltaLen, offsetBits, offsetBitsCsum, csum);
@@ -357,6 +364,9 @@ internal sealed class LatentVarBatchDecoder
             }
         }
     }
+
+    private static void ThrowOutOfBounds() =>
+        throw new EndOfStreamException("Pco: page body extends past the end of the data");
 
     /// <summary>
     /// Vectorized offset reads for chunks where every offset fits in 57 bits.

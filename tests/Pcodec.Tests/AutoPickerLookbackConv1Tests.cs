@@ -11,7 +11,10 @@ namespace Clast.Pcodec.Tests;
 /// <summary>
 /// Confirms <see cref="Pco.Compress{T}"/>'s auto-picker actually selects
 /// Lookback for periodic data and Conv1 for autoregressive data, in addition
-/// to Consecutive for monotonic data.
+/// to Consecutive for monotonic data. The first two take a
+/// <see cref="CompressOptions.ThoroughDeltaSearch"/>: like the Rust reference, the default
+/// never tries Conv1, and rejects Lookback where it saves too little to be worth
+/// decoding slower.
 /// </summary>
 public sealed class AutoPickerLookbackConv1Tests
 {
@@ -26,7 +29,7 @@ public sealed class AutoPickerLookbackConv1Tests
         // Period-7 repeating pattern, 1000 elements. Consecutive deltas don't
         // help (any order leaves big residuals); Lookback(period=7) is near-zero.
         var values = Enumerable.Range(0, 1000).Select(i => (i % 7) * 1_000_000).ToArray();
-        byte[] auto = Pco.Compress<int>(values);
+        byte[] auto = Pco.Compress<int>(values, new CompressOptions { ThoroughDeltaSearch = true });
         // Compare against the best of Consecutive(0..7) — these are the
         // alternatives the picker would have without Lookback/Conv1.
         int bestConsecutive = int.MaxValue;
@@ -58,7 +61,7 @@ public sealed class AutoPickerLookbackConv1Tests
             double pred = 1.5 * values[i - 1] - 0.6 * values[i - 2];
             values[i] = (int)pred + rng.Next(-10, 10);
         }
-        byte[] auto = Pco.Compress<int>(values);
+        byte[] auto = Pco.Compress<int>(values, new CompressOptions { ThoroughDeltaSearch = true });
         int bestConsecutive = int.MaxValue;
         for (int order = 0; order <= 7; order++)
         {

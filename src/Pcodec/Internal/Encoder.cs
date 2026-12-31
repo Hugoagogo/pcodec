@@ -6,8 +6,8 @@ using System;
 namespace Clast.Pcodec.Internal;
 
 /// <summary>
-/// Encoder for standalone pco bytes. Supports Classic and IntMult modes with
-/// optional Consecutive delta encoding on the primary latent variable.
+/// Encodes chunks: splits values into latent variables, delta-encodes and bins them, and
+/// writes the result in the standalone or wrapped layout.
 /// </summary>
 internal static class Encoder
 {
@@ -22,6 +22,8 @@ internal static class Encoder
         public ModeVariant Mode;
         /// <summary>For IntMult: the integer base. For FloatMult: <c>to_latent_ordered(base)</c>.</summary>
         public ulong MultBase;
+        /// <summary>For FloatMult: the inverse to find multiples with; 0 to derive it from the base.</summary>
+        public double FloatMultInvBase;
         /// <summary>For FloatQuant: number of low mantissa bits routed to the secondary latent.</summary>
         public int FloatQuantK;
         /// <summary>Consecutive delta order in [0, 7]; 0 means no Consecutive delta.</summary>
@@ -50,6 +52,28 @@ internal static class Encoder
         NumberType numberType,
         LatentType latentType,
         ChunkOptions options)
+    {
+        ValidateOptions(options, latentType);
+        ValidateChunkSize(latents.Length);
+
+        EncoderScratch scratch = EncoderScratch.Rent();
+        latents.CopyTo(scratch.EnsureLatents(latents.Length));
+        BitWriter w = scratch.Writer;
+        w.Reset();
+        WriteStandaloneHeader(w, numberType, latents.Length);
+        if (latents.Length > 0)
+        {
+            EncodedChunk chunk = EncodeChunk(
+                scratch, latents.Length, numberType, latentType, options, CompressOptions.DefaultCompressionLevel);
+            WriteStandaloneChunk(w, chunk);
+        }
+        w.WriteAlignedByte(Constants.MagicTerminationByte);
+        byte[] result = w.ToArray();
+        EncoderScratch.Return(scratch);
+        return result;
+    }
+
+    private static void ValidateOptions(in ChunkOptions options, LatentType latentType)
     {
         if (options.ConsecutiveDeltaOrder < 0 || options.ConsecutiveDeltaOrder > Constants.MaxConsecutiveDeltaOrder)
         {
@@ -111,203 +135,242 @@ internal static class Encoder
                     nameof(options));
             }
         }
+    }
 
-        int n = latents.Length;
-        var w = new BitWriter(initialCapacity: Math.Max(64, 16 + n * 8));
+    // ---------- Chunk ----------
 
-        WriteStandaloneHeader(w, numberType, n);
+    /// <summary>
+    /// A chunk that is ready to be written. Its latent variables live in the
+    /// <see cref="EncoderScratch"/> it was encoded with, until that encodes another chunk.
+    /// </summary>
+    internal struct EncodedChunk
+    {
+        public ChunkOptions Options;
+        public NumberType NumberType;
+        public int LatentBits;
+        public int N;
+        public LatentVarEncoder Primary;
+        public LatentVarEncoder? Secondary;
+        public LatentVarEncoder? Delta;
+        public ulong[] PrimaryMoments;
+        public int PrimaryNMoments;
+    }
 
-        if (n > 0)
+    /// <summary>
+    /// Encode the first <paramref name="n"/> &gt; 0 of <see cref="EncoderScratch.Latents"/>.
+    /// Without <paramref name="fixedOptions"/>, mode and delta encoding are chosen from samples.
+    /// </summary>
+    internal static EncodedChunk EncodeChunk(
+        EncoderScratch scratch, int n, NumberType numberType, LatentType latentType, ChunkOptions? fixedOptions, int compressionLevel,
+        bool thoroughDeltaSearch = false)
+    {
+        int latentBits = LatentTypes.BitWidth(latentType);
+        int binsLog = ChunkPlanner.UnoptimizedBinsLog(compressionLevel, n);
+        ChunkOptions options = fixedOptions
+            ?? ChunkPlanner.ChooseMode(new ReadOnlySpan<ulong>(scratch.Latents, 0, n), numberType, scratch);
+
+        bool hasSecondary = SplitLatents(scratch, n, latentType, options);
+        if (fixedOptions is null)
         {
-            WriteChunk(w, latents, numberType, latentType, options);
+            ChunkPlanner.ChooseDelta(ref options, scratch.Primary, n, latentType, binsLog, thoroughDeltaSearch, scratch);
         }
 
-        // Termination byte.
-        w.WriteAlignedBytes(new byte[] { Constants.MagicTerminationByte });
+        var chunk = new EncodedChunk
+        {
+            Options = options,
+            NumberType = numberType,
+            LatentBits = latentBits,
+            N = n,
+            Primary = scratch.PrimaryVar,
+            PrimaryMoments = scratch.Moments,
+        };
+        DeltaEncodeAndTrain(scratch, ref chunk, latentType, binsLog);
+        if (hasSecondary)
+        {
+            // Secondary latents matter less for size, so spend less time on them.
+            scratch.SecondaryVar.Train(
+                scratch.Secondary, 0, n, latentType, Math.Min(binsLog, MaxSecondaryBinsLog), scratch);
+            chunk.Secondary = scratch.SecondaryVar;
+        }
 
-        return w.ToArray();
+        if (fixedOptions is null && MayExceedUncompressedSize(chunk, latentType))
+        {
+            chunk.Options = new ChunkOptions { Mode = ModeVariant.Classic };
+            chunk.Primary.UseTrivialBin(scratch.Latents, n, latentType);
+            chunk.PrimaryNMoments = 0;
+            chunk.Secondary = null;
+            chunk.Delta = null;
+        }
+
+        chunk.Delta?.EncodeBins();
+        chunk.Primary.EncodeBins();
+        chunk.Secondary?.EncodeBins();
+        return chunk;
     }
 
-    // ---------- Header ----------
+    private const int MaxSecondaryBinsLog = 6;
 
-    /// <summary>
-    /// Write the .pco standalone header. Call once at the start of a streaming
-    /// session before any chunk bytes; <paramref name="nHint"/> is a best-effort
-    /// total-element preallocation hint (0 = unknown).
-    /// </summary>
-    internal static void WriteStandaloneHeaderPublic(BitWriter w, NumberType numberType, int nHint)
-        => WriteStandaloneHeader(w, numberType, nHint);
-
-    /// <summary>
-    /// Encode a single chunk's bytes — preamble + chunk meta + page meta + page body —
-    /// without header or terminator. The streaming writer calls this once per
-    /// buffered chunk, prefixed by the header (once) and followed by a terminator
-    /// byte at end-of-stream.
-    /// </summary>
-    internal static void WriteChunkPublic(
-        BitWriter w,
-        Span<ulong> latents,
-        NumberType numberType,
-        LatentType latentType,
-        ChunkOptions options)
-        => WriteChunk(w, latents, numberType, latentType, options);
-
-    // ---------- Wrapped-format split ----------
-
-    /// <summary>
-    /// State produced by running the mode/delta split + bin selection + ANS
-    /// encoding for a chunk. Holds the per-var encoders and lets the chunk-meta
-    /// and page bytes be emitted to separate <see cref="BitWriter"/>s, which is
-    /// what the wrapped format needs.
-    /// </summary>
-    internal sealed class ChunkEncoderState
+    /// <summary>Fill the scratch's primary and (if the mode has them) secondary latents.</summary>
+    private static bool SplitLatents(EncoderScratch scratch, int n, LatentType latentType, in ChunkOptions options)
     {
-        public ChunkOptions Options = default!;
-        public NumberType NumberType;
-        public LatentType LatentType;
-        public int N;
-        public int LatentBits;
-        public LatentVarEncoder PrimaryEnc = default!;
-        public LatentVarEncoder? SecondaryEnc;
-        public LatentVarEncoder? DeltaLatentEnc;
-        public int PrimaryNPerState;
-    }
+        var latents = new ReadOnlySpan<ulong>(scratch.Latents, 0, n);
+        ulong[] primary = EncoderScratch.Ensure(ref scratch.Primary, n);
+        if (options.Mode == ModeVariant.Classic)
+        {
+            latents.CopyTo(primary);
+            return false;
+        }
 
-    /// <summary>
-    /// Run mode/delta split, bin selection, and reverse ANS encoding for a chunk.
-    /// Returns the state that can drive subsequent <see cref="EmitChunkMeta"/>
-    /// and <see cref="EmitPage"/> calls.
-    /// </summary>
-    internal static ChunkEncoderState BuildChunkEncoders(
-        Span<ulong> latents,
-        NumberType numberType,
-        LatentType latentType,
-        ChunkOptions options)
-    {
-        ValidateChunkSize(latents.Length);
+        ulong[] secondary = EncoderScratch.Ensure(ref scratch.Secondary, n);
         int latentBits = LatentTypes.BitWidth(latentType);
-        ulong mask = latentBits == 64 ? ulong.MaxValue : (1UL << latentBits) - 1UL;
-        ulong mid = 1UL << (latentBits - 1);
-
-        ulong[] primaryLatents;
-        ulong[]? secondaryLatents;
         switch (options.Mode)
         {
-            case ModeVariant.Classic:
-                primaryLatents = latents.ToArray();
-                secondaryLatents = null;
-                break;
             case ModeVariant.IntMult:
-                (primaryLatents, secondaryLatents) = IntMultSplit.Split(latents, options.MultBase);
+                IntMultSplit.Split(latents, options.MultBase, latentBits, primary, secondary);
+                break;
+            case ModeVariant.FloatMult when latentType == LatentType.U32:
+                float baseF = FloatLatent.FromLatentOrderedF32((uint)options.MultBase);
+                float invBaseF = options.FloatMultInvBase != 0 ? (float)options.FloatMultInvBase : 1.0f / baseF;
+                FloatMultSplit.SplitF32(latents, baseF, invBaseF, primary, secondary);
                 break;
             case ModeVariant.FloatMult:
-                (primaryLatents, secondaryLatents) = latentType == LatentType.U32
-                    ? FloatMultSplit.SplitF32(latents, options.MultBase)
-                    : FloatMultSplit.SplitF64(latents, options.MultBase);
+                double baseD = FloatLatent.FromLatentOrderedF64(options.MultBase);
+                double invBaseD = options.FloatMultInvBase != 0 ? options.FloatMultInvBase : 1.0 / baseD;
+                FloatMultSplit.SplitF64(latents, baseD, invBaseD, primary, secondary);
                 break;
             case ModeVariant.FloatQuant:
-                (primaryLatents, secondaryLatents) = FloatQuantSplit.Split(latents, options.FloatQuantK, latentBits);
+                FloatQuantSplit.Split(latents, options.FloatQuantK, latentBits, primary, secondary);
                 break;
             default:
                 throw new NotSupportedException($"Pco: encoder mode {options.Mode} is not yet implemented");
         }
+        return true;
+    }
 
-        int primaryNPerState;
-        ulong[] primaryDeltaMoments;
-        ulong[] primaryPostDelta;
-        LatentVarEncoder? deltaLatentEnc = null;
-        if (options.Conv1Config.HasValue)
+    private static void DeltaEncodeAndTrain(EncoderScratch scratch, ref EncodedChunk chunk, LatentType latentType, int binsLog)
+    {
+        ulong[] primary = scratch.Primary;
+        ulong[] moments = scratch.Moments;
+        int n = chunk.N;
+        ulong mask = ulong.MaxValue >> (64 - chunk.LatentBits);
+        ulong mid = 1UL << (chunk.LatentBits - 1);
+        int bodyStart = 0;
+        int bodyN = n;
+        if (chunk.Options.Conv1Config is Conv1Encode.Conv1Config conv1)
         {
-            var conv1 = options.Conv1Config.Value;
-            primaryDeltaMoments = Conv1Encode.EncodeInPlace(conv1, primaryLatents, mask, mid);
-            int primarySkip = Math.Min(conv1.Weights.Length, primaryLatents.Length);
-            primaryPostDelta = SliceCopy(primaryLatents, primarySkip);
-            primaryNPerState = conv1.Weights.Length;
+            chunk.PrimaryNMoments = conv1.Weights.Length;
+            Conv1Encode.EncodeInPlace(conv1, primary, n, mask, mid, moments);
+            bodyStart = Math.Min(conv1.Weights.Length, n);
+            bodyN = n - bodyStart;
         }
-        else if (options.LookbackWindowNLog > 0)
+        else if (chunk.Options.LookbackWindowNLog > 0)
         {
-            int stateN = 1 << options.LookbackStateNLog;
-            uint[] lookbacks = LookbackEncode.ChooseLookbacks(
-                options.LookbackWindowNLog, options.LookbackStateNLog, primaryLatents);
-            primaryDeltaMoments = LookbackEncode.EncodeInPlace(stateN, lookbacks, primaryLatents, mask, mid);
-            int primarySkip = Math.Min(stateN, primaryLatents.Length);
-            primaryPostDelta = SliceCopy(primaryLatents, primarySkip);
-            primaryNPerState = stateN;
-
-            var lookbackLatents = new ulong[lookbacks.Length];
-            for (int i = 0; i < lookbacks.Length; i++) lookbackLatents[i] = lookbacks[i];
-            deltaLatentEnc = new LatentVarEncoder(lookbackLatents, Array.Empty<ulong>(), LatentType.U32);
+            int stateN = 1 << chunk.Options.LookbackStateNLog;
+            if (moments.Length < stateN) chunk.PrimaryMoments = scratch.Moments = moments = new ulong[stateN];
+            ulong[] lookbacks = EncoderScratch.Ensure(ref scratch.Lookbacks, n);
+            bodyN = LookbackEncode.ChooseLookbacks(
+                chunk.Options.LookbackWindowNLog, chunk.Options.LookbackStateNLog, primary, n, mask, lookbacks, scratch.LookbackTables);
+            LookbackEncode.EncodeInPlace(stateN, lookbacks, primary, n, mask, mid, moments);
+            bodyStart = n - bodyN;
+            chunk.PrimaryNMoments = stateN;
+            chunk.Delta = scratch.DeltaVar;
+            chunk.Delta.Train(lookbacks, 0, bodyN, LatentType.U32, binsLog, scratch);
         }
-        else
+        else if (chunk.Options.ConsecutiveDeltaOrder > 0)
         {
-            primaryDeltaMoments = ApplyConsecutiveEncodeFull(
-                primaryLatents, options.ConsecutiveDeltaOrder, mask, mid);
-            int primarySkip = Math.Min(options.ConsecutiveDeltaOrder, primaryLatents.Length);
-            primaryPostDelta = SliceCopy(primaryLatents, primarySkip);
-            primaryNPerState = options.ConsecutiveDeltaOrder;
+            chunk.PrimaryNMoments = chunk.Options.ConsecutiveDeltaOrder;
+            for (int pass = 0; pass < chunk.PrimaryNMoments; pass++)
+            {
+                moments[pass] = bodyN > 0 ? primary[0] & mask : 0;
+                bodyN = ConsecutiveEncode.DifferencesInPlace(primary, bodyN);
+            }
+            ConsecutiveEncode.ToggleCenter(primary, primary, bodyN, mask, mid);
+        }
+        chunk.Primary.Train(primary, bodyStart, bodyN, latentType, binsLog, scratch);
+    }
+
+    /// <summary>
+    /// Whether the chunk could come out larger than storing the latents as they are. The
+    /// choices were made on a sample, which may not have been representative.
+    /// </summary>
+    private static bool MayExceedUncompressedSize(in EncodedChunk chunk, LatentType latentType)
+    {
+        if (chunk.Options.Mode == ModeVariant.Classic
+            && chunk.Options.ConsecutiveDeltaOrder == 0
+            && chunk.Options.LookbackWindowNLog == 0
+            && !chunk.Options.Conv1Config.HasValue)
+        {
+            return false;
         }
 
-        var primaryEnc = new LatentVarEncoder(primaryPostDelta, primaryDeltaMoments, latentType);
-        LatentVarEncoder? secondaryEnc = secondaryLatents is null
-            ? null
-            : new LatentVarEncoder(secondaryLatents, Array.Empty<ulong>(), latentType);
+        long metaBits = Constants.BitsToEncodeModeVariant + Constants.MaxDeltaEncodingBits;
+        long uncompressedBits = metaBits
+            + Constants.BitsToEncodeAnsSizeLog + Constants.BitsToEncodeNBins
+            + chunk.LatentBits + LatentTypes.OffsetBitsFieldWidth(latentType);
+        long uncompressed = (uncompressedBits + 7) / 8 + ((long)chunk.N * chunk.LatentBits + 7) / 8;
 
-        return new ChunkEncoderState
+        metaBits += chunk.Options.Mode switch
         {
-            Options = options,
-            NumberType = numberType,
-            LatentType = latentType,
-            N = latents.Length,
-            LatentBits = latentBits,
-            PrimaryEnc = primaryEnc,
-            SecondaryEnc = secondaryEnc,
-            DeltaLatentEnc = deltaLatentEnc,
-            PrimaryNPerState = primaryNPerState,
+            ModeVariant.Classic => 0,
+            ModeVariant.FloatQuant => Constants.BitsToEncodeQuantizeK,
+            _ => chunk.LatentBits,
         };
+        metaBits += chunk.Primary.ChunkMetaBits;
+        long pageMetaBits = chunk.Primary.PageMetaBits(chunk.PrimaryNMoments);
+        long bodyBits = 7 + chunk.Primary.WorstCaseBodyBits;
+        AddWorstCase(chunk.Delta, ref metaBits, ref pageMetaBits, ref bodyBits);
+        AddWorstCase(chunk.Secondary, ref metaBits, ref pageMetaBits, ref bodyBits);
+        return (metaBits + 7) / 8 + (pageMetaBits + 7) / 8 + (bodyBits + 7) / 8 > uncompressed;
     }
 
-    /// <summary>Emit the chunk-metadata block (mode + delta + per-var bin tables, byte-aligned at end).</summary>
-    internal static void EmitChunkMeta(BitWriter w, ChunkEncoderState state)
+    private static void AddWorstCase(LatentVarEncoder? latentVar, ref long metaBits, ref long pageMetaBits, ref long bodyBits)
     {
-        WriteModeBits(w, state.Options, state.LatentBits);
-        WriteDeltaEncodingBits(w, state.Options);
-        state.DeltaLatentEnc?.WriteChunkMeta(w);
-        state.PrimaryEnc.WriteChunkMeta(w);
-        state.SecondaryEnc?.WriteChunkMeta(w);
+        if (latentVar is null) return;
+        metaBits += latentVar.ChunkMetaBits;
+        pageMetaBits += latentVar.PageMetaBits(0);
+        bodyBits += latentVar.WorstCaseBodyBits;
+    }
+
+    // ---------- Writing ----------
+
+    /// <summary>
+    /// Write a chunk in the standalone layout: preamble + chunk meta + page meta + page body.
+    /// The caller writes the header before the first chunk and a terminator after the last.
+    /// </summary>
+    internal static void WriteStandaloneChunk(BitWriter w, in EncodedChunk chunk)
+    {
+        w.WriteAlignedByte((byte)chunk.NumberType);
+        w.WriteBitsFromUInt64Up57((ulong)(chunk.N - 1), Constants.BitsToEncodeNEntries);
+        WriteChunkMeta(w, chunk);
+        WritePage(w, chunk);
+    }
+
+    /// <summary>Write the chunk-metadata block (mode + delta + per-var bin tables, byte-aligned at end).</summary>
+    internal static void WriteChunkMeta(BitWriter w, in EncodedChunk chunk)
+    {
+        WriteModeBits(w, chunk.Options, chunk.LatentBits);
+        WriteDeltaEncodingBits(w, chunk.Options);
+        chunk.Delta?.WriteChunkMeta(w);
+        chunk.Primary.WriteChunkMeta(w);
+        chunk.Secondary?.WriteChunkMeta(w);
         w.FinishByte();
     }
 
-    /// <summary>Emit the page-meta + page-body block (single page per chunk in our encoder).</summary>
-    internal static void EmitPage(BitWriter w, ChunkEncoderState state)
+    /// <summary>Write the page-meta + page-body block (single page per chunk in our encoder).</summary>
+    internal static void WritePage(BitWriter w, in EncodedChunk chunk)
     {
-        state.DeltaLatentEnc?.WritePageMeta(w);
-        state.PrimaryEnc.WritePageMeta(w);
-        state.SecondaryEnc?.WritePageMeta(w);
+        chunk.Delta?.WritePageMeta(w, default);
+        chunk.Primary.WritePageMeta(w, new ReadOnlySpan<ulong>(chunk.PrimaryMoments, 0, chunk.PrimaryNMoments));
+        chunk.Secondary?.WritePageMeta(w, default);
         w.FinishByte();
 
-        int primaryCursor = 0;
-        int deltaCursor = 0;
-        int secondaryCursor = 0;
-        for (int batchStart = 0; batchStart < state.N; batchStart += Constants.FullBatchN)
+        // A delta-encoded variable has fewer latents than the page has numbers, so its last
+        // batches come out short.
+        for (int batchStart = 0; batchStart < chunk.N; batchStart += Constants.FullBatchN)
         {
-            int batchN = Math.Min(Constants.FullBatchN, state.N - batchStart);
-            int nRemaining = state.N - batchStart;
-            int primaryPre = Math.Min(batchN, Math.Max(0, nRemaining - state.PrimaryNPerState));
-
-            if (state.DeltaLatentEnc is not null)
-            {
-                state.DeltaLatentEnc.WriteBatchBody(w, deltaCursor, deltaCursor + primaryPre);
-                deltaCursor += primaryPre;
-            }
-            state.PrimaryEnc.WriteBatchBody(w, primaryCursor, primaryCursor + primaryPre);
-            primaryCursor += primaryPre;
-
-            if (state.SecondaryEnc is not null)
-            {
-                int secondaryPre = batchN; // secondary uses NoOp delta
-                state.SecondaryEnc.WriteBatchBody(w, secondaryCursor, secondaryCursor + secondaryPre);
-                secondaryCursor += secondaryPre;
-            }
+            chunk.Delta?.WriteBatchBody(w, batchStart);
+            chunk.Primary.WriteBatchBody(w, batchStart);
+            chunk.Secondary?.WriteBatchBody(w, batchStart);
         }
         w.FinishByte();
     }
@@ -322,16 +385,21 @@ internal static class Encoder
         }
     }
 
-    private static void WriteStandaloneHeader(BitWriter w, NumberType numberType, int nHint)
+    /// <summary>
+    /// Write the .pco standalone header. Call once, before any chunk;
+    /// <paramref name="nHint"/> is a best-effort total-element preallocation hint (0 = unknown).
+    /// </summary>
+    internal static void WriteStandaloneHeader(BitWriter w, NumberType numberType, int nHint)
     {
-        w.WriteAlignedBytes(new byte[]
-        {
-            Constants.MagicByte0, Constants.MagicByte1, Constants.MagicByte2, Constants.MagicByte3,
-        });
+        w.WriteAlignedByte(Constants.MagicByte0);
+        w.WriteAlignedByte(Constants.MagicByte1);
+        w.WriteAlignedByte(Constants.MagicByte2);
+        w.WriteAlignedByte(Constants.MagicByte3);
         w.WriteBitsFromUInt64Up57((ulong)Constants.CurrentStandaloneVersion, Constants.BitsToEncodeStandaloneVersion);
-        w.WriteAlignedBytes(new byte[] { (byte)numberType });
+        w.WriteAlignedByte((byte)numberType);
         WriteNHintVarint(w, (ulong)nHint);
-        w.WriteAlignedBytes(new byte[] { (byte)Constants.CurrentFormatMajor, (byte)Constants.CurrentFormatMinor });
+        w.WriteAlignedByte((byte)Constants.CurrentFormatMajor);
+        w.WriteAlignedByte((byte)Constants.CurrentFormatMinor);
     }
 
     private static void WriteNHintVarint(BitWriter w, ulong n)
@@ -352,19 +420,6 @@ internal static class Encoder
         w.WriteBitsFromUInt64Up57((ulong)(power - 1), Constants.BitsToEncodeVarintPower);
         w.WriteBitsFromUInt64(n, power);
         w.FinishByte();
-    }
-
-    // ---------- Chunk ----------
-
-    private static void WriteChunk(BitWriter w, Span<ulong> latents, NumberType numberType, LatentType latentType, ChunkOptions options)
-    {
-        ChunkEncoderState state = BuildChunkEncoders(latents, numberType, latentType, options);
-        // Standalone chunk preamble: type byte + (n - 1) in BitsToEncodeNEntries bits.
-        // Wrapped format omits this — caller manages framing externally.
-        w.WriteAlignedBytes(new byte[] { (byte)numberType });
-        w.WriteBitsFromUInt64Up57((ulong)(state.N - 1), Constants.BitsToEncodeNEntries);
-        EmitChunkMeta(w, state);
-        EmitPage(w, state);
     }
 
     private static void WriteModeBits(BitWriter w, ChunkOptions options, int latentBits)
@@ -432,48 +487,4 @@ internal static class Encoder
             w.WriteBool(false); // secondary_uses_delta=false (always for our encoder)
         }
     }
-
-    /// <summary>
-    /// Apply Consecutive(order) delta encoding in place over the full array,
-    /// then toggle-center the post-delta tail. Returns the order moments.
-    /// </summary>
-    private static ulong[] ApplyConsecutiveEncodeFull(ulong[] latents, int order, ulong mask, ulong mid)
-    {
-        if (order == 0)
-        {
-            return Array.Empty<ulong>();
-        }
-
-        var moments = new ulong[order];
-        int len = latents.Length;
-        int start = 0;
-        for (int pass = 0; pass < order; pass++)
-        {
-            if (start >= len)
-            {
-                moments[pass] = 0;
-                continue;
-            }
-            moments[pass] = latents[start];
-            for (int i = len - 1; i > start; i--)
-            {
-                latents[i] = (latents[i] - latents[i - 1]) & mask;
-            }
-            start++;
-        }
-        for (int i = start; i < len; i++)
-        {
-            latents[i] = (latents[i] ^ mid) & mask;
-        }
-        return moments;
-    }
-
-    private static ulong[] SliceCopy(ulong[] src, int skip)
-    {
-        if (skip >= src.Length) return Array.Empty<ulong>();
-        var dst = new ulong[src.Length - skip];
-        Array.Copy(src, skip, dst, 0, dst.Length);
-        return dst;
-    }
-
 }

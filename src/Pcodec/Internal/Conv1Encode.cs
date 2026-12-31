@@ -26,7 +26,6 @@ namespace Clast.Pcodec.Internal;
 internal static class Conv1Encode
 {
     private const int MaxConv1Quantization = 31; // 5-bit field
-    private const int MaxConv1NWeights = 32;     // 5-bit field stores n-1
 
     /// <summary>Conv1 picker output. Matches the on-wire chunk-meta fields.</summary>
     internal struct Conv1Config
@@ -41,14 +40,13 @@ internal static class Conv1Encode
     /// Returns null if the regression is ill-conditioned or quantization
     /// would underflow.
     /// </summary>
-    public static Conv1Config? ChooseConfig(int order, ulong[] latents, int latentBits)
+    public static Conv1Config? ChooseConfig(int order, ReadOnlySpan<ulong> latents, int latentBits)
     {
-        if (order < 1 || order > MaxConv1NWeights) return null;
+        if (order < 1 || order > Constants.MaxConv1Order) return null;
         if (latents.Length < order + 1) return null;
         if (latentBits >= 64)
         {
-            // Conv1 needs a wider signed accumulator (i64) than the latent's
-            // unsigned width to avoid overflow in weight*latent products.
+            // There is no accumulator wide enough for weight * latent products.
             return null;
         }
 
@@ -77,26 +75,29 @@ internal static class Conv1Encode
         double floatBias = (1.0 - totalWeight) * center + solution[order];
         if (!IsFinite(floatBias)) return null;
 
-        // Quantization budget: bound by three independent constraints —
-        //   (a) i64 accumulator: 2^q * 2 * (totalAbsWeight * L::MAX + |bias|) <= 2^63
+        // Decoders accumulate predictions in a signed integer of twice the latent's width, and
+        // the Rust reference rejects chunks that could overflow it. So quantization is bound by
+        //   (a) the accumulator: 2^q * 2 * (totalAbsWeight * L::MAX + |bias|) <= its maximum
         //   (b) i32 weight storage on the wire: 2^q * max|weight| <= 2^31 - 1
-        //   (c) format max (5-bit field): q <= 31
-        double latentMax = latentBits >= 64 ? double.PositiveInfinity : (double)((1UL << latentBits) - 1UL);
-        double accumulatorMax = (double)long.MaxValue;
+        //   (c) format max (5-bit field) and the accumulator's width: q <= min(31, width - 1)
+        int accumulatorBits = 2 * latentBits;
+        double latentMax = (1UL << latentBits) - 1UL;
+        double accumulatorMax = long.MaxValue >> (64 - accumulatorBits);
         double denom = totalAbsWeight * latentMax + Math.Abs(floatBias) + 1.0;
         if (denom <= 0) return null;
         int qFromAccumulator = (int)Math.Floor(Math.Log(accumulatorMax / denom, 2)) - 1;
         double maxWeightAbs = 1.0; // floor avoids log(0) when weights are tiny
         for (int i = 0; i < order; i++) maxWeightAbs = Math.Max(maxWeightAbs, Math.Abs(solution[i]));
         int qFromI32Weight = (int)Math.Floor(Math.Log(int.MaxValue / maxWeightAbs, 2));
-        int quantization = Math.Min(Math.Min(qFromAccumulator, qFromI32Weight), MaxConv1Quantization);
+        int quantization = Math.Min(
+            Math.Min(qFromAccumulator, qFromI32Weight), Math.Min(MaxConv1Quantization, accumulatorBits - 1));
         if (quantization < 0) return null;
 
         double quantizeFactor = Math.Pow(2.0, quantization);
         var weights = new long[order];
         for (int i = 0; i < order; i++)
         {
-            weights[i] = (long)Math.Round(solution[i] * quantizeFactor);
+            weights[i] = (long)FloatLatent.RoundAwayF64(solution[i] * quantizeFactor);
         }
         long bias = (long)(floatBias * quantizeFactor);
         return new Conv1Config { Quantization = quantization, Bias = bias, Weights = weights };
@@ -104,22 +105,21 @@ internal static class Conv1Encode
 
     /// <summary>
     /// Apply Conv1 encoding in place: for each latent past the order-prefix,
-    /// subtract the prediction and toggle-center. Returns the initial state
-    /// (the first <c>order</c> latents, captured before any rewriting).
+    /// subtract the prediction and toggle-center. The body starts at index <c>order</c>;
+    /// <paramref name="state"/> receives the latents before it.
     /// </summary>
-    public static ulong[] EncodeInPlace(Conv1Config config, ulong[] latents, ulong mask, ulong mid)
+    public static void EncodeInPlace(Conv1Config config, ulong[] latents, int n, ulong mask, ulong mid, ulong[] state)
     {
         long[] weights = config.Weights;
         long bias = config.Bias;
         int q = config.Quantization;
         int order = weights.Length;
 
-        ulong[] state = new ulong[order];
-        int realOrder = Math.Min(order, latents.Length);
-        Array.Copy(latents, 0, state, 0, realOrder);
+        Array.Clear(state, 0, order);
+        Array.Copy(latents, 0, state, 0, Math.Min(order, n));
 
         // Right-to-left pass so each prediction reads still-original latents.
-        for (int i = latents.Length - 1; i >= order; i--)
+        for (int i = n - 1; i >= order; i--)
         {
             long s = bias;
             for (int j = 0; j < order; j++)
@@ -127,15 +127,8 @@ internal static class Conv1Encode
                 s = unchecked(s + weights[j] * (long)latents[i - order + j]);
             }
             long prediction = (s < 0 ? 0 : s) >> q;
-            latents[i] = unchecked(latents[i] - (ulong)prediction) & mask;
+            latents[i] = (unchecked(latents[i] - (ulong)prediction) & mask) ^ mid;
         }
-        // Toggle-center the entire array (the first `order` slots are junk
-        // post-encode but still go through the binner).
-        for (int i = 0; i < latents.Length; i++)
-        {
-            latents[i] = (latents[i] ^ mid) & mask;
-        }
-        return state;
     }
 
     // ---------- Matrix algebra (column-major, just enough for Cholesky LSQ) ----------
@@ -281,7 +274,7 @@ internal static class Conv1Encode
         }
     }
 
-    private static ulong ApproxMedian(ulong[] latents)
+    private static ulong ApproxMedian(ReadOnlySpan<ulong> latents)
     {
         if (latents.Length == 0) return 0;
         // Sample a few values and return the middle one. Cheap and robust to outliers.

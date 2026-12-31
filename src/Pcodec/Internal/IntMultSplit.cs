@@ -16,17 +16,31 @@ internal static class IntMultSplit
     /// Split <paramref name="latents"/> into (mults, adjs) using the given base.
     /// <paramref name="multBase"/> must be &gt; 1 (callers enforce this).
     /// </summary>
-    public static (ulong[] mults, ulong[] adjs) Split(ReadOnlySpan<ulong> latents, ulong multBase)
+    public static void Split(ReadOnlySpan<ulong> latents, ulong multBase, int latentBits, Span<ulong> mults, Span<ulong> adjs)
     {
-        int n = latents.Length;
-        var mults = new ulong[n];
-        var adjs = new ulong[n];
-        for (int i = 0; i < n; i++)
+        mults = mults.Slice(0, latents.Length);
+        adjs = adjs.Slice(0, latents.Length);
+#if NET8_0_OR_GREATER
+        if (latentBits <= 32)
+        {
+            // For 32-bit u and base, the high half of u * ceil(2^64 / base) is exactly u / base.
+            ulong reciprocal = ulong.MaxValue / multBase + 1;
+            for (int i = 0; i < latents.Length; i++)
+            {
+                ulong u = latents[i];
+                ulong mult = Math.BigMul(u, reciprocal, out _);
+                mults[i] = mult;
+                adjs[i] = u - mult * multBase;
+            }
+            return;
+        }
+#endif
+        for (int i = 0; i < latents.Length; i++)
         {
             ulong u = latents[i];
-            mults[i] = u / multBase;
-            adjs[i] = u % multBase;
+            ulong mult = u / multBase;
+            mults[i] = mult;
+            adjs[i] = u - mult * multBase;
         }
-        return (mults, adjs);
     }
 }

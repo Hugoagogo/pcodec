@@ -34,6 +34,33 @@ internal static class FloatLatent
     private const uint MantissaPlus1F32 = 1u << 24;   // 2^MANTISSA_DIGITS for f32
     private const ulong MantissaPlus1F64 = 1UL << 53; // 2^MANTISSA_DIGITS for f64
 
+    // ---------- rounding ----------
+
+    // Rust's f32::round and f64::round take halves away from zero; Math.Round takes them to
+    // the nearest even integer. Adding the largest number below 0.5 and dropping the fraction
+    // is exact for every value, and keeps the sign of zero.
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static double RoundAwayF64(double x)
+    {
+        const double AlmostHalf = 0.49999999999999994;
+#if NET8_0_OR_GREATER
+        return Math.Truncate(x + Math.CopySign(AlmostHalf, x));
+#else
+        return x == 0 ? x : Math.Truncate(x + (x < 0 ? -AlmostHalf : AlmostHalf));
+#endif
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static float RoundAwayF32(float x)
+    {
+#if NET8_0_OR_GREATER
+        return MathF.Truncate(x + MathF.CopySign(0.49999997f, x));
+#else
+        return (float)RoundAwayF64(x);
+#endif
+    }
+
     // ---------- to_latent_ordered ----------
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

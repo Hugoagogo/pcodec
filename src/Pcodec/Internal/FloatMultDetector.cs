@@ -6,355 +6,392 @@ using System;
 namespace Clast.Pcodec.Internal;
 
 /// <summary>
-/// Detects whether the float latents look like multiples of some common base
-/// (e.g., 0.1, 0.01, 1.0, 0.25), suitable for FloatMult mode.
-/// Returns the latent-ordered base, or null if no candidate fits well enough.
+/// The values mode detection for floats looks at: magnitudes of a sample of the chunk's
+/// normal numbers. f32 values are held as doubles, and <see cref="Round"/> brings every
+/// arithmetic result back to f32, which gives the same results as f32 arithmetic.
+/// </summary>
+internal readonly struct FloatSample
+{
+    public readonly double[] Values;
+    public readonly int N;
+    public readonly bool IsF32;
+
+    private FloatSample(double[] values, int n, bool isF32)
+    {
+        Values = values;
+        N = n;
+        IsF32 = isF32;
+    }
+
+    /// <summary>Explicit mantissa bits.</summary>
+    public int PrecisionBits => IsF32 ? 23 : 52;
+
+    public int LatentBits => IsF32 ? 32 : 64;
+
+    /// <summary>Draw a sample; <see cref="N"/> is 0 if too few values are usable.</summary>
+    public static FloatSample Choose(ReadOnlySpan<ulong> latents, bool isF32, EncoderScratch scratch)
+    {
+        int sampled = Sampling.ChooseModeSample(latents, scratch);
+        double[] values = EncoderScratch.Ensure(ref scratch.FloatSample, sampled);
+        int n = 0;
+        for (int i = 0; i < sampled; i++)
+        {
+            ulong latent = scratch.ModeSample[i];
+            double abs = Math.Abs(isF32
+                ? FloatLatent.FromLatentOrderedF32((uint)latent)
+                : FloatLatent.FromLatentOrderedF64(latent));
+            // Infinities, NaNs and tiny floats can be compressed, but not learned from.
+            // The comparisons are false for NaN.
+            double smallest = isF32 ? 1.1754943508222875e-38 : 2.2250738585072014e-308;
+            double largest = isF32 ? float.MaxValue * 0.5 : double.MaxValue * 0.5;
+            if (abs >= smallest && abs <= largest) values[n++] = abs;
+        }
+        return new FloatSample(values, n >= Sampling.MinSample ? n : 0, isF32);
+    }
+
+    /// <summary>Round to the sample's own precision.</summary>
+    public double Round(double x) => IsF32 ? (float)x : x;
+
+    /// <summary>Bits of a value in the sample's own format.</summary>
+    public ulong Bits(double x) =>
+        IsF32 ? FloatLatent.SingleToUInt32Bits((float)x) : FloatLatent.DoubleToUInt64Bits(x);
+
+    /// <summary>Trailing zeros of the mantissa, at most <see cref="PrecisionBits"/>.</summary>
+    public int TrailingMantissaZeros(double x) => Math.Min(PrecisionBits, BitMath.TrailingZeroCount(Bits(x)));
+
+    /// <summary>The unbiased exponent of a positive double; -1023 for 0.</summary>
+    public static int Exponent(double x) => (int)(FloatLatent.DoubleToUInt64Bits(x) >> 52) - 1023;
+
+    /// <summary>Round a value ≥ 0 to the nearest integer, halves up.</summary>
+    public static double RoundToInt(double x)
+    {
+        double floor = Math.Floor(x);
+        return x - floor >= 0.5 ? floor + 1 : floor;
+    }
+}
+
+/// <summary>
+/// Detects whether the floats look like multiples of some common base (0.1, 0.01, 1/7, 4096, …)
+/// with small floating point errors, suitable for FloatMult mode.
 /// </summary>
 /// <remarks>
-/// <para>
-/// First-cut: try a fixed list of candidate bases (decimals + simple
-/// dyadic fractions) and pick the one most values "snap" to within a relative
-/// tolerance. Catches the common decimal-step case
-/// (<c>0.0, 0.1, 0.2, ...</c>) and integer-valued floats.
-/// </para>
-/// <para>
-/// Doesn't yet do Rust's full Euclidean-pair-GCD search, which would catch
-/// arbitrary bases like <c>1/7</c> or <c>π</c>. Add that detector if real
-/// data shows up that needs it.
-/// </para>
+/// Mirrors Rust's <c>mode::float_mult::compute_bid</c>: three methods each propose a base,
+/// and the one with the largest estimated savings on the sample wins.
 /// </remarks>
 internal static class FloatMultDetector
 {
-    /// <summary>Candidate inverse-bases ordered preferentially (larger base first to keep mults small).</summary>
-    private static readonly double[] CandidateInvBases =
+    private const int RequiredPrecisionBits = 6;
+    private const double SnapThresholdAbsolute = 0.02;
+    private const double SnapThresholdDecimalRelative = 0.01;
+    private const int InterestingTrailingZeros = 5;
+    private const double RequiredTrailingZerosFrequency = 0.5;
+    private const double RequiredPowerOfTenFrequency = 0.5;
+    private const double RequiredGcdPairFrequency = 0.001;
+    private const int PowerOfTenMaxSampleN = 200;
+    private const double PowerOfTenPValue = 0.01;
+    private const double Log10Of2 = 0.301029995663981195;
+    private const double RequiredBitsSavedPerNum = 0.5;
+
+    /// <summary>A base with its inverse; whichever is exact was chosen first.</summary>
+    internal readonly struct Config
     {
-        1.0,                  // base = 1.0  (integer-valued floats)
-        2.0, 4.0, 8.0,        // dyadic
-        10.0,                 // base = 0.1
-        100.0,
-        1000.0,
-        10_000.0,
-        100_000.0,
-        1_000_000.0,
-        10_000_000.0,
-        100_000_000.0,
-        1_000_000_000.0,
-    };
+        public readonly double Base;
+        public readonly double InvBase;
 
-    private const int SampleSize = 96;
-    private const double SnapRelativeTolerance = 1e-12; // ~1 ULP for f64
-    private const double SnapAbsoluteFloor = 1e-300;
-    private const double RequiredMatchFraction = 0.95;
-
-    /// <summary>f64 detector. Returns latent-ordered base or null.</summary>
-    public static ulong? DetectF64(ReadOnlySpan<ulong> latents)
-    {
-        int n = latents.Length;
-        if (n < 8) return null;
-
-        Span<double> samples = n <= SampleSize ? new double[n] : new double[SampleSize];
-        if (n <= SampleSize)
+        public Config(double @base, double invBase)
         {
-            for (int i = 0; i < n; i++) samples[i] = FloatLatent.FromLatentOrderedF64(latents[i]);
+            Base = @base;
+            InvBase = invBase;
         }
-        else
-        {
-            var rng = new Random(Seed: 17);
-            for (int i = 0; i < SampleSize; i++)
-            {
-                samples[i] = FloatLatent.FromLatentOrderedF64(latents[rng.Next(n)]);
-            }
-        }
-
-        int countableSamples = 0;
-        foreach (double s in samples)
-        {
-            if (IsFiniteD(s)) countableSamples++;
-        }
-        if (countableSamples < 8) return null;
-
-        int requiredMatches = (int)Math.Ceiling(countableSamples * RequiredMatchFraction);
-
-        // Pass 1: simple candidate-base sweep (decimals + dyadic). Catches the
-        // most common cases cheaply.
-        foreach (double invBase in CandidateInvBases)
-        {
-            double baseD = 1.0 / invBase;
-            int matches = 0;
-            foreach (double num in samples)
-            {
-                if (!IsFiniteD(num)) continue;
-                double scaled = num * invBase;
-                if (!IsFiniteD(scaled)) continue;
-                double mult = Math.Round(scaled);
-                double reconstructed = mult * baseD;
-                double err = Math.Abs(num - reconstructed);
-                double tol = Math.Max(Math.Abs(num) * SnapRelativeTolerance, SnapAbsoluteFloor);
-                if (err <= tol) matches++;
-            }
-            if (matches >= requiredMatches)
-            {
-                if (baseD == 1.0 && !LooksLikeIntegerValuedFloats(samples)) continue;
-                return FloatLatent.ToLatentOrderedF64(baseD);
-            }
-        }
-
-        // Pass 2: pair-wise approximate Euclidean GCD. Catches arbitrary bases
-        // like 1/7 or π that the candidate sweep misses.
-        double? euclideanBase = ChooseConfigByEuclideanF64(samples);
-        if (euclideanBase.HasValue)
-        {
-            return FloatLatent.ToLatentOrderedF64(euclideanBase.Value);
-        }
-        return null;
     }
 
+    /// <summary>f64 detector. Returns latent-ordered base or null.</summary>
+    public static ulong? DetectF64(ReadOnlySpan<ulong> latents) =>
+        DetectBase(latents, isF32: false) is double b ? FloatLatent.ToLatentOrderedF64(b) : null;
+
     /// <summary>f32 detector. Returns latent-ordered base or null.</summary>
-    public static ulong? DetectF32(ReadOnlySpan<ulong> latents)
+    public static ulong? DetectF32(ReadOnlySpan<ulong> latents) =>
+        DetectBase(latents, isF32: true) is double b ? FloatLatent.ToLatentOrderedF32((float)b) : null;
+
+    private static double? DetectBase(ReadOnlySpan<ulong> latents, bool isF32)
     {
-        int n = latents.Length;
-        if (n < 8) return null;
+        EncoderScratch scratch = EncoderScratch.Rent();
+        FloatSample sample = FloatSample.Choose(latents, isF32, scratch);
+        double? result = Detect(sample, scratch, out Config config) > 0 ? config.Base : null;
+        EncoderScratch.Return(scratch);
+        return result;
+    }
 
-        Span<float> samples = n <= SampleSize ? new float[n] : new float[SampleSize];
-        if (n <= SampleSize)
+    /// <summary>Returns the estimated bits saved per value over Classic; 0 if no base is worthwhile.</summary>
+    public static double Detect(in FloatSample sample, EncoderScratch scratch, out Config config)
+    {
+        config = default;
+        double best = 0;
+        if (sample.N == 0) return best;
+
+        if (TryPowersOfTen(sample, out Config candidate)) Consider(sample, scratch, candidate, ref best, ref config);
+        if (TryTrailingZeros(sample, scratch, out candidate)) Consider(sample, scratch, candidate, ref best, ref config);
+        if (TryEuclidean(sample, scratch, out candidate)) Consider(sample, scratch, candidate, ref best, ref config);
+        return best;
+    }
+
+    private static void Consider(
+        in FloatSample sample, EncoderScratch scratch, Config candidate, ref double best, ref Config config)
+    {
+        double saved = BitsSavedPerNum(sample, scratch, candidate);
+        // Ties go to the later method, as in Rust.
+        if (saved >= RequiredBitsSavedPerNum && saved >= best)
         {
-            for (int i = 0; i < n; i++) samples[i] = FloatLatent.FromLatentOrderedF32((uint)latents[i]);
+            best = saved;
+            config = candidate;
         }
-        else
+    }
+
+    private static double BitsSavedPerNum(in FloatSample sample, EncoderScratch scratch, Config config)
+    {
+        int precisionBits = sample.PrecisionBits;
+        SavingsCounter savings = scratch.Savings;
+        savings.Reset(sample.N);
+        for (int i = 0; i < sample.N; i++)
         {
-            var rng = new Random(Seed: 17);
-            for (int i = 0; i < SampleSize; i++)
+            double x = sample.Values[i];
+            double mult = FloatSample.RoundToInt(sample.Round(x * config.InvBase));
+            int exponent = FloatSample.Exponent(mult);
+            int interBaseBits = exponent < 0 ? 0 : Math.Max(0, precisionBits - exponent);
+            // Both are positive, so their bits are in the same order as their values.
+            ulong approx = sample.Bits(mult * config.Base);
+            ulong actual = sample.Bits(x);
+            ulong absAdj = actual > approx ? actual - approx : approx - actual;
+            // Assume P(adj) ≈ 1 / (2 · (adj² + 1)), so an adjustment costs 1 + 2 · log2|adj| bits.
+            int adjBits = 1 + 2 * BitMath.BitLength(absAdj);
+            savings.Add(FloatLatent.DoubleToUInt64Bits(mult), interBaseBits - adjBits);
+        }
+        return savings.BitsSavedPerNum(sample.N);
+    }
+
+    private static Config FromBase(in FloatSample sample, double b) => new Config(b, sample.Round(1.0 / b));
+
+    private static Config FromInvBase(in FloatSample sample, double inv) => new Config(sample.Round(1.0 / inv), inv);
+
+    // ---------- decimals too fine for the Euclidean algorithm ----------
+
+    private static bool TryPowersOfTen(in FloatSample sample, out Config config)
+    {
+        double[] values = sample.Values;
+        int n = Math.Min(sample.N, PowerOfTenMaxSampleN);
+        int typicalLog10 = (int)Math.Log10(ChoosePivot(values, n));
+        int minLog = Math.Min(typicalLog10 - (int)(sample.PrecisionBits * Log10Of2) + 1, -1);
+        int maxLog = Math.Min(typicalLog10 - (int)(sample.PrecisionBits * Log10Of2 / 2.0) + 1, -1);
+        double pValue = sample.Round(PowerOfTenPValue);
+
+        for (int log = maxLog; log >= minLog; log--)
+        {
+            double invBase = sample.Round(PowerOf10(-log));
+            int amenable = 0;
+            for (int i = 0; i < n; i++)
             {
-                samples[i] = FloatLatent.FromLatentOrderedF32((uint)latents[rng.Next(n)]);
+                double mult = sample.Round(values[i] * invBase);
+                double distance = Math.Abs(mult - FloatSample.RoundToInt(mult));
+                if (distance < pValue) amenable++;
+            }
+            if (amenable >= n * RequiredPowerOfTenFrequency)
+            {
+                config = FromInvBase(sample, invBase);
+                return true;
             }
         }
+        config = default;
+        return false;
+    }
 
-        int countableSamples = 0;
-        foreach (float s in samples)
+    private static readonly double[] ExactPowersOf10 =
+    {
+        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
+        1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+    };
+
+    private static double PowerOf10(int exponent) =>
+        exponent < ExactPowersOf10.Length ? ExactPowersOf10[exponent] : Math.Pow(10, exponent);
+
+    /// <summary>As <see cref="SortUtils.ChoosePivot"/>: a typical value, cheaply.</summary>
+    private static double ChoosePivot(double[] v, int n)
+    {
+        int a = n / 4, b = n / 2, c = n * 3 / 4;
+        if (n < 8) return v[b];
+        if (n < 50) return Median(v[a], v[b], v[c]);
+        return Median(
+            Median(v[a - 1], v[a], v[a + 1]),
+            Median(v[b - 1], v[b], v[b + 1]),
+            Median(v[c - 1], v[c], v[c + 1]));
+    }
+
+    private static double Median(double a, double b, double c) =>
+        Math.Max(Math.Min(a, b), Math.Min(Math.Max(a, b), c));
+
+    // ---------- multiples of an exact power of 2 ----------
+
+    private static bool TryTrailingZeros(in FloatSample sample, EncoderScratch scratch, out Config config)
+    {
+        config = default;
+        double[] values = sample.Values;
+        int precisionBits = sample.PrecisionBits;
+
+        // The greatest k such that 2^k divides all the floats with enough trailing zeros.
+        int k = int.MaxValue;
+        int count = 0;
+        for (int i = 0; i < sample.N; i++)
         {
-            if (IsFiniteF(s)) countableSamples++;
-        }
-        if (countableSamples < 8) return null;
-
-        int requiredMatches = (int)Math.Ceiling(countableSamples * RequiredMatchFraction);
-
-        foreach (double invBaseD in CandidateInvBases)
-        {
-            float invBase = (float)invBaseD;
-            float baseF = 1.0f / invBase;
-            int matches = 0;
-            foreach (float num in samples)
+            int trailingZeros = sample.TrailingMantissaZeros(values[i]);
+            if (trailingZeros >= InterestingTrailingZeros)
             {
-                if (!IsFiniteF(num)) continue;
-                float scaled = num * invBase;
-                if (!IsFiniteF(scaled)) continue;
-                float mult = (float)Math.Round(scaled);
-                float reconstructed = mult * baseF;
-                float err = Math.Abs(num - reconstructed);
-                // f32 has ~6× looser ULPs than f64; relative tolerance ~ 2^-23.
-                float tol = Math.Max(Math.Abs(num) * 1e-6f, 1e-30f);
-                if (err <= tol) matches++;
-            }
-            if (matches >= requiredMatches)
-            {
-                bool looksInt = true;
-                foreach (float s in samples)
-                {
-                    if (IsFiniteF(s) && Math.Abs(s - (float)Math.Round(s)) > 1e-6f * Math.Max(Math.Abs(s), 1f))
-                    {
-                        looksInt = false;
-                        break;
-                    }
-                }
-                if (baseF == 1.0f && !looksInt) continue;
-                return FloatLatent.ToLatentOrderedF32(baseF);
+                count++;
+                k = Math.Min(k, FloatSample.Exponent(values[i]) - (precisionBits - trailingZeros));
             }
         }
+        int required = Math.Max((int)Math.Ceiling(sample.N * RequiredTrailingZerosFrequency), Sampling.MinSample);
+        if (count < required) return false;
 
-        // Pass 2: Euclidean GCD on f32 values (lifted to double precision so the
-        // approximation has headroom).
-        var samplesD = new double[samples.Length];
-        for (int i = 0; i < samples.Length; i++) samplesD[i] = samples[i];
-        double? euclideanBase = ChooseConfigByEuclideanF64(samplesD);
-        if (euclideanBase.HasValue)
+        ulong[] multiples = EncoderScratch.Ensure(ref scratch.ModeSample, sample.N);
+        int nMultiples = 0;
+        for (int i = 0; i < sample.N; i++)
         {
-            return FloatLatent.ToLatentOrderedF32((float)euclideanBase.Value);
+            double x = values[i];
+            int exponent = FloatSample.Exponent(x);
+            int ownK = exponent - (precisionBits - sample.TrailingMantissaZeros(x));
+            if (ownK >= k && exponent < k + sample.LatentBits)
+            {
+                ulong mantissa = (FloatLatent.DoubleToUInt64Bits(x) << 11) | 0x8000_0000_0000_0000UL;
+                multiples[nMultiples++] = mantissa >> (63 - (exponent - k));
+            }
         }
-        return null;
+        if (nMultiples < required) return false;
+
+        ulong intBase = IntMultDetector.ChooseCandidateBase(multiples, nMultiples, scratch, out _);
+        double b = sample.Round(sample.Round(Math.Max(intBase, 1)) * Math.Pow(2, k));
+        if (!(b > 0)) return false;
+        config = FromBase(sample, b);
+        return true;
     }
 
     // ---------- approximate Euclidean GCD ----------
 
-    private const int F64PrecisionBits = 52;
-    private const int RequiredPrecisionBits = 6;
-    private const double SnapThresholdAbsolute = 0.02;
-    private const double SnapThresholdDecimalRelative = 0.01;
-    private const double RequiredGcdPairFrequency = 0.001;
-
-    private static double? ChooseConfigByEuclideanF64(ReadOnlySpan<double> sample)
+    private static bool TryEuclidean(in FloatSample sample, EncoderScratch scratch, out Config config)
     {
-        double? raw = ApproxSampleGcdEuclideanF64(sample);
-        if (!raw.HasValue) return null;
-        double centered = CenterSampleBaseF64(raw.Value, sample);
-        return SnapToIntReciprocalF64(centered);
+        config = default;
+        double raw = ApproxSampleGcd(sample, scratch);
+        if (raw == 0) return false;
+        double centered = CenterSampleBase(sample, raw);
+        if (!(centered > 0) || double.IsInfinity(centered)) return false;
+        config = SnapToIntReciprocal(sample, centered);
+        return true;
     }
 
-    private static double? ApproxSampleGcdEuclideanF64(ReadOnlySpan<double> sample)
+    /// <summary>A GCD that is common among pairs of the sample, or 0.</summary>
+    private static double ApproxSampleGcd(in FloatSample sample, EncoderScratch scratch)
     {
-        var gcds = new System.Collections.Generic.List<double>();
-        for (int i = 0; i + 1 < sample.Length; i += 2)
+        double[] values = sample.Values;
+        double[] gcds = EncoderScratch.Ensure(ref scratch.PairGcds, sample.N / 2);
+        int n = 0;
+        for (int i = 0; i + 1 < sample.N; i += 2)
         {
-            double a = sample[i];
-            double b = sample[i + 1];
-            if (!IsFiniteD(a) || !IsFiniteD(b)) continue;
-            double greater = Math.Max(a, b);
-            double lesser = Math.Min(a, b);
-            double? gcd = ApproxPairGcdF64(greater, lesser);
-            if (gcd.HasValue) gcds.Add(gcd.Value);
+            double gcd = ApproxPairGcd(sample, Math.Max(values[i], values[i + 1]), Math.Min(values[i], values[i + 1]));
+            if (gcd != 0) gcds[n++] = gcd;
         }
 
-        int requiredPairs = 1 + (int)Math.Ceiling(sample.Length * RequiredGcdPairFrequency);
-        if (gcds.Count < requiredPairs) return null;
+        int required = 1 + (int)Math.Ceiling(sample.N * RequiredGcdPairFrequency);
+        if (n < required) return 0;
 
-        gcds.Sort();
-        foreach (double percentile in new[] { 0.1, 0.3, 0.5 })
+        Array.Sort(gcds, 0, n);
+        double tolerance = sample.Round(0.01);
+        for (int tenths = 1; tenths <= 5; tenths += 2)
         {
-            double candidate = gcds[(int)(percentile * gcds.Count)];
-            if (candidate <= 0 || !IsFiniteD(candidate)) continue;
+            double candidate = gcds[(int)(tenths / 10.0 * n)];
+            double maxDistance = sample.Round(tolerance * candidate);
             int similar = 0;
-            foreach (double gcd in gcds)
+            for (int i = 0; i < n; i++)
             {
-                if (Math.Abs(gcd - candidate) < 0.01 * candidate) similar++;
+                if (Math.Abs(gcds[i] - candidate) < maxDistance) similar++;
             }
-            if (similar >= requiredPairs) return candidate;
+            if (similar >= required) return candidate;
         }
-        return null;
+        return 0;
     }
 
     /// <summary>
     /// Approximate Euclidean GCD on a positive pair, tracking accumulated error.
-    /// Returns null if the algorithm can't converge with the available precision.
+    /// Returns 0 if the algorithm can't converge with the available precision.
     /// </summary>
-    private static double? ApproxPairGcdF64(double greater, double lesser)
+    private static double ApproxPairGcd(in FloatSample sample, double greater, double lesser)
     {
-        if (IsApproxZeroF64(lesser, greater) || lesser == greater) return null;
+        double machineEps = sample.IsF32 ? 1.1920928955078125e-07 : 2.220446049250313e-16; // 2^-precision
+        double insignificant = sample.Round(greater * (machineEps * (1 << RequiredPrecisionBits)));
+        if (lesser <= insignificant || lesser == greater) return 0;
 
-        double machineEps = Math.Pow(2, -F64PrecisionBits);
-        double pGreaterValue = greater, pGreaterErr = 0;
-        double pLesserValue = lesser, pLesserErr = 0;
-        // Bound iterations so a misbehaving input can't loop forever.
-        for (int iter = 0; iter < 200; iter++)
+        double a = greater, aErr = 0;
+        double b = lesser, bErr = 0;
+        while (true)
         {
-            double prev = pGreaterValue;
-            double ratio = Math.Round(pGreaterValue / pLesserValue);
-            if (!IsFiniteD(ratio)) return null;
-            pGreaterErr += ratio * pLesserErr + pGreaterValue * machineEps;
-            pGreaterValue = Math.Abs(pGreaterValue - ratio * pLesserValue);
+            double prev = a;
+            double ratio = FloatSample.RoundToInt(sample.Round(a / b));
+            aErr = sample.Round(aErr + sample.Round(sample.Round(ratio * bErr) + sample.Round(a * machineEps)));
+            a = Math.Abs(sample.Round(a - sample.Round(ratio * b)));
 
-            if (IsSmallRemainderF64(pGreaterValue, prev) || pGreaterValue <= pGreaterErr)
-            {
-                return pLesserValue;
-            }
-            if (IsApproxZeroF64(pGreaterValue, greater) || IsImpreciseF64(pGreaterValue, pGreaterErr))
-            {
-                return null;
-            }
+            if (a <= prev * (1.0 / 65536) || a <= aErr) return b;
+            // The negated form also stops on NaN.
+            if (a <= insignificant || !(a > aErr * (1 << RequiredPrecisionBits))) return 0;
 
-            // Swap so |greater| > |lesser| invariant holds for the next iter.
-            double tmpV = pGreaterValue, tmpE = pGreaterErr;
-            pGreaterValue = pLesserValue;
-            pGreaterErr = pLesserErr;
-            pLesserValue = tmpV;
-            pLesserErr = tmpE;
+            (a, b) = (b, a);
+            (aErr, bErr) = (bErr, aErr);
         }
-        return null;
     }
-
-    private static bool IsApproxZeroF64(double small, double big)
-    {
-        int sparePrecision = F64PrecisionBits - RequiredPrecisionBits;
-        return small <= big * Math.Pow(2, -sparePrecision);
-    }
-
-    private static bool IsSmallRemainderF64(double remainder, double original) =>
-        remainder <= original * Math.Pow(2, -16);
-
-    private static bool IsImpreciseF64(double value, double err) =>
-        value <= err * Math.Pow(2, RequiredPrecisionBits);
 
     /// <summary>
     /// Refine the Euclidean-derived base by minimizing the weighted average
     /// deviation of <c>mult * base - x</c> over the sample.
     /// </summary>
-    private static double CenterSampleBaseF64(double base_, ReadOnlySpan<double> sample)
+    private static double CenterSampleBase(in FloatSample sample, double b)
     {
-        double invBase = 1.0 / base_;
+        double invBase = sample.Round(1.0 / b);
         double tweakSum = 0, tweakWeight = 0;
-        for (int i = 0; i < sample.Length; i++)
+        for (int i = 0; i < sample.N; i++)
         {
-            double x = sample[i];
-            if (!IsFiniteD(x)) continue;
-            double mult = Math.Round(x * invBase);
+            double x = sample.Values[i];
+            double mult = FloatSample.RoundToInt(sample.Round(x * invBase));
             if (mult == 0.0) continue;
-            int multExponent = ExponentF64(Math.Abs(mult));
-            if (multExponent < F64PrecisionBits)
+            int exponent = FloatSample.Exponent(mult);
+            if (exponent < sample.PrecisionBits)
             {
-                double overshoot = mult * base_ - x;
-                double weight = F64PrecisionBits - multExponent;
-                tweakSum += weight * (overshoot / mult);
-                tweakWeight += weight;
+                double overshoot = sample.Round(sample.Round(mult * b) - x);
+                double weight = sample.PrecisionBits - exponent;
+                tweakSum = sample.Round(tweakSum + sample.Round(weight * sample.Round(overshoot / mult)));
+                tweakWeight = sample.Round(tweakWeight + weight);
             }
         }
-        if (tweakWeight == 0.0) return base_;
-        return base_ - tweakSum / tweakWeight;
-    }
-
-    private static int ExponentF64(double x)
-    {
-        ulong bits = FloatLatent.DoubleToUInt64Bits(x);
-        int rawExp = (int)((bits >> 52) & 0x7FFu);
-        return rawExp - 1023;
+        return sample.Round(b - sample.Round(tweakSum / tweakWeight));
     }
 
     /// <summary>
-    /// If the inverse base is close to a small integer (e.g., 7 for 1/7) or a
+    /// If the inverse base is close to an integer (e.g., 7 for 1/7) or a
     /// power of 10, snap to that exact value; else keep the raw base.
     /// </summary>
-    private static double SnapToIntReciprocalF64(double base_)
+    /// <remarks>
+    /// Rust also snaps the inverse of a base over 50 to 0, which makes that base useless.
+    /// We keep it, so on rare chunks we find a FloatMult base that Rust misses.
+    /// </remarks>
+    private static Config SnapToIntReciprocal(in FloatSample sample, double b)
     {
-        if (!IsFiniteD(base_) || base_ <= 0.0) return base_;
-        double invBase = 1.0 / base_;
-        if (!IsFiniteD(invBase)) return base_;
-
-        double roundInvBase = Math.Round(invBase);
-        if (roundInvBase >= 1.0
-            && Math.Abs(invBase - roundInvBase) < SnapThresholdAbsolute)
+        double invBase = sample.Round(1.0 / b);
+        double rounded = FloatSample.RoundToInt(invBase);
+        if (Math.Abs(sample.Round(invBase - rounded)) < sample.Round(SnapThresholdAbsolute) && rounded > 0)
         {
-            return 1.0 / roundInvBase;
+            return FromInvBase(sample, rounded);
         }
-        if (invBase > 0.0)
+        double decimalInvBase = sample.Round(Math.Pow(10, FloatLatent.RoundAwayF64(Math.Log10(invBase))));
+        if (sample.Round(Math.Abs(sample.Round(invBase - decimalInvBase)) / invBase)
+            < sample.Round(SnapThresholdDecimalRelative))
         {
-            double decimalInvBase = Math.Pow(10, Math.Round(Math.Log10(invBase)));
-            if (decimalInvBase >= 1.0
-                && Math.Abs(invBase - decimalInvBase) / invBase < SnapThresholdDecimalRelative)
-            {
-                return 1.0 / decimalInvBase;
-            }
+            return FromInvBase(sample, decimalInvBase);
         }
-        return base_;
+        return FromBase(sample, b);
     }
-
-    private static bool LooksLikeIntegerValuedFloats(Span<double> samples)
-    {
-        foreach (double s in samples)
-        {
-            if (!IsFiniteD(s)) continue;
-            if (Math.Abs(s - Math.Round(s)) > 1e-12 * Math.Max(Math.Abs(s), 1.0)) return false;
-        }
-        return true;
-    }
-
-    // double.IsFinite / float.IsFinite were added in .NET Core 2.1 — not in netstandard2.0.
-    private static bool IsFiniteD(double x) => !double.IsNaN(x) && !double.IsInfinity(x);
-    private static bool IsFiniteF(float x) => !float.IsNaN(x) && !float.IsInfinity(x);
 }
